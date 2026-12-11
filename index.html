@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>[데모] 이미지 → 3D 장면 뷰어 (Map to 3D)</title>
+  <meta name="claude:search" content="Map to 3D: a browser tool that turns one picture plus its depth, normal and segmentation maps into a 3D scene you can orbit, relight and throw balls into. Upload, drop or paste your own images and they are applied at once: a lone picture gets its depth map estimated in the browser, a normal map is worked out from the depth, objects are picked out of the depth as a rough segment map and the space behind them is filled in as a rough background, an emptied background you bring gets its own depth estimated and matched to the scene, and maps you bring are sorted into the right slot; twelve sample scenes are included. Dark sidebar of controls beside a WebGL view. Also known as an image to 3D viewer, depth map viewer, 2.5D parallax scene, 배경 이미지 3D 변환.">
+  <link rel="stylesheet" href="src/style.css">
+  <style>
+    /* additions to the original stylesheet, for the upload controls only */
+    #mapNote, #exportNote { white-space: pre-line; overflow-wrap: anywhere; }
+    #mapNote:empty, #exportNote:empty { display: none; }
+    #mapNote { margin-top: 8px; }
+    #busy { display: none; position: absolute; left: 14px; top: 14px; padding: 6px 12px; border-radius: 8px;
+      background: rgba(21,24,29,.9); border: 1px solid var(--accent); color: var(--accent); font-weight: 600;
+      pointer-events: none; font-variant-numeric: tabular-nums; }
+    .slots { margin-top: 8px; }
+    .slot canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .slot .tag { position: absolute; left: 6px; top: 5px; font-size: 10px; padding: 0 5px; border-radius: 4px;
+      background: rgba(13,15,18,.8); color: var(--accent); }
+    .credit { color: var(--muted); font-size: 11px; margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
+    .credit a { color: inherit; }
+    .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .head h1 { margin: 0 0 4px; }
+    .head .tools { display: flex; gap: 4px; --claude-height: 28px; --claude-radius: 8px;
+      --claude-color: var(--fg); --claude-background: var(--chip); }
+  </style>
+  <script type="importmap">
+    { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    } }
+  </script>
+</head>
+<body>
+  <aside id="panel">
+    <div class="head">
+      <h1>Map → 3D</h1>
+      <span class="tools"><claude-people></claude-people><claude-comment></claude-comment><claude-share></claude-share></span>
+    </div>
+    <p class="sub">Drop a picture and its Nano Banana 3 maps anywhere. They are sorted automatically. Add the emptied background and its depth to fill the holes behind objects.</p>
+
+    <section>
+      <h2>Samples</h2>
+      <div id="samples" class="chips"></div>
+    </section>
+
+    <section>
+      <h2>Maps</h2>
+      <button id="upload" class="wide on">이미지 올리기</button>
+      <p class="help">그림 한 장만 올려도 Depth 맵을 자동으로 만들어 바로 입체로 보여 줍니다. 맵을 같이 올리면 종류별로 자동 분류해 그대로 씁니다. 화면에 끌어다 놓거나 Ctrl+V 로 붙여 넣어도 됩니다. 한 칸만 바꾸려면 그 칸을 누르거나 그 칸에 놓으세요. 나머지 칸도 Depth에서 대강 만들어 채우며, 그런 칸에는 auto 표시가 붙습니다. 물체를 지운 배경 그림이 있으면 Background 칸에 놓으세요. 대강 메운 것보다 훨씬 낫고, 그 Depth까지 만들어 줍니다.</p>
+      <div id="slots" class="slots"></div>
+      <input id="file" type="file" accept="image/*" multiple hidden>
+      <p id="mapNote" class="help"></p>
+      <label class="check"><input id="fresh" type="checkbox" checked> 새 그림을 올리면 이전 맵 비우기</label>
+      <label class="check"><input id="autoDepth" type="checkbox" checked> Depth · Background depth 가 없으면 자동 생성</label>
+      <label class="check"><input id="autoNormals" type="checkbox" checked> Normals 맵이 없으면 Depth에서 계산</label>
+      <label class="check"><input id="autoSeg" type="checkbox" checked> Segments 맵이 없으면 Depth로 물체를 대강 나누기</label>
+      <label class="check"><input id="autoBg" type="checkbox" checked> Background 가 없으면 물체 뒤를 대강 메우기</label>
+      <label class="check"><input id="genBg" type="checkbox" checked> Background 가 없으면 피사체를 분리하고 배경을 생성</label>
+      <label class="row"><span>자동 Depth 정밀도</span>
+        <select id="depthSize">
+          <option value="518" selected>빠르게</option>
+          <option value="770">정밀하게</option>
+          <option value="1022">가장 정밀하게</option>
+          <option value="518:2">타일 2×2 · 디테일</option>
+          <option value="518:3">타일 3×3 · 디테일 최대</option>
+        </select>
+      </label>
+      <p class="help">타일은 그림을 겹치는 조각으로 나눠 각각 추정한 뒤 전체 추정 위에 잔 디테일만 얹습니다. 얇은 물체와 윤곽이 더 살아나고, 2×2는 5번 · 3×3은 10번 추정하므로 그만큼 오래 걸립니다.</p>
+      <button id="makeDepth" class="wide">Depth 자동 생성</button>
+      <button id="makeBg" class="wide">Background 다시 생성</button>
+      <p class="help">배경 생성은 분리 → 생성 → Depth 순서로 합니다. 먼저 그림에서 인물(실사·캐릭터)을 분리하고, 원본의 Depth로 인물이 들고 있는 것까지 더한 뒤, 그 자리를 주변을 이어 그려 메운 배경을 Background 칸에 넣고, 그 배경의 Depth를 따로 계산합니다. 인물이 없는 그림은 Depth로 고른 물체를 분리합니다. 브라우저에서 도는 작은 모델이라 벽·바닥·흐린 배경은 잘 잇지만, 화면을 크게 가린 자리는 흐릿하거나 엉뚱하게 나옵니다. 더 좋은 배경 그림이 있으면 Background 칸에 놓으세요.</p>
+      <button id="clearMaps" class="wide">맵 모두 비우기</button>
+    </section>
+
+    <section>
+      <h2>View</h2>
+      <div class="seg" id="mode">
+        <button data-v="0" class="on">Color</button>
+        <button data-v="1">Depth</button>
+        <button data-v="2">Normals</button>
+        <button data-v="3">Segments</button>
+      </div>
+      <div class="seg" id="modeMat">
+        <button data-v="4">Roughness</button>
+        <button data-v="5">Metal</button>
+        <button data-v="6">AO</button>
+      </div>
+      <div class="seg" id="surface">
+        <button data-v="mesh" class="on">Surface</button>
+        <button data-v="points">Points</button>
+      </div>
+      <label class="row"><span>Detail</span>
+        <select id="detail">
+          <option value="320">Low</option>
+          <option value="512">Medium</option>
+          <option value="720">High</option>
+          <option value="1024" selected>Very high</option>
+          <option value="1440">Ultra</option>
+        </select>
+      </label>
+      <label class="row"><span>Point size</span><input id="psize" type="range" min="0.5" max="4" step="0.1" value="1.6"></label>
+      <label class="check"><input id="isolate" type="checkbox"> Show segmented objects only</label>
+      <label class="check"><input id="showFg" type="checkbox" checked> Show foreground objects</label>
+      <label class="check"><input id="sway" type="checkbox" checked> Sway camera</label>
+      <label class="row"><span>흔들림 크기 <b id="swayAmtV"></b></span><input id="swayAmt" type="range" min="0" max="2" step="0.05" value="0.5"></label>
+      <label class="row"><span>흔들림 속도 <b id="swaySpeedV"></b></span><input id="swaySpeed" type="range" min="0.1" max="2" step="0.05" value="1"></label>
+      <label class="row"><span>회전 한계 <b id="orbitLimitV"></b></span><input id="orbitLimit" type="range" min="5" max="180" step="5" value="180"></label>
+      <label class="row"><span>마우스 감도 <b id="mouseV"></b></span><input id="mouse" type="range" min="0.1" max="1.5" step="0.05" value="1"></label>
+    </section>
+
+    <section>
+      <h2>Geometry</h2>
+      <label class="row"><span>Depth encoding</span>
+        <select id="encoding">
+          <option value="auto" selected>Auto</option>
+          <option value="rainbow">Rainbow, metric (NB3)</option>
+          <option value="gray-near">Gray, white = near</option>
+          <option value="gray-far">Gray, white = far</option>
+        </select>
+      </label>
+      <label class="check"><input id="shiftFix" type="checkbox" checked> Correct depth offset with normals</label>
+      <label class="row"><span>Gray depth range <b id="rangeV"></b></span><input id="range" type="range" min="2" max="120" step="0.1" value="25"></label>
+      <label class="row"><span>Gray depth curve</span>
+        <select id="curve"><option value="log" selected>Logarithmic</option><option value="linear">Linear</option><option value="inverse">Inverse (AI depth)</option></select>
+      </label>
+      <label class="row"><span>Field of view <b id="fovV"></b></span><input id="fov" type="range" min="20" max="110" step="1" value="60"></label>
+      <label class="row"><span>Edge cut <b id="edgeV"></b></span><input id="edge" type="range" min="0.02" max="0.6" step="0.01" value="0.08"></label>
+      <label class="row"><span>Refine with normals</span><input id="refine" type="range" min="0" max="1" step="0.05" value="0.7"></label>
+      <label class="row"><span>Smoothing</span><input id="smooth" type="range" min="0" max="5" step="1" value="2"></label>
+      <label class="row"><span>Sky</span>
+        <select id="sky"><option value="backdrop" selected>Far backdrop</option><option value="hide">Hide</option></select>
+      </label>
+    </section>
+
+    <section>
+      <h2>Light</h2>
+      <label class="row"><span>Relight</span><input id="relight" type="range" min="0" max="1" step="0.01" value="0"></label>
+      <label class="row"><span>Shadows</span><input id="shadow" type="range" min="0" max="1" step="0.05" value="0.7"></label>
+      <label class="row"><span>Specular</span><input id="spec" type="range" min="0" max="1.5" step="0.05" value="0.35"></label>
+      <label class="row"><span>Sun strength</span><input id="sun" type="range" min="0" max="2" step="0.05" value="1"></label>
+      <label class="row"><span>Sun angle</span><input id="langle" type="range" min="-180" max="180" step="1" value="40"></label>
+      <div id="lights" class="lights"></div>
+      <button id="addLight" class="wide">+ Add light</button>
+      <p id="lightHint" class="help" style="display:none">Click a light in the view to select it, then drag its arrows to move it along an axis, the small squares to slide it on a plane, or the centre to move it freely.</p>
+    </section>
+
+    <section>
+      <h2>Material · PBR</h2>
+      <label class="check"><input id="pbr" type="checkbox"> 그림에서 추정한 재질로 빛 계산</label>
+      <label class="row"><span>디테일 노멀 <b id="bumpV"></b></span><input id="bump" type="range" min="0" max="3" step="0.05" value="1"></label>
+      <label class="row"><span>거칠기 <b id="roughV"></b></span><input id="rough" type="range" min="0.3" max="1.7" step="0.05" value="1"></label>
+      <label class="row"><span>금속성 <b id="metalV"></b></span><input id="metal" type="range" min="0" max="2" step="0.05" value="1"></label>
+      <label class="row"><span>AO <b id="aoV"></b></span><input id="ao" type="range" min="0" max="2" step="0.05" value="1"></label>
+      <p class="help">그림의 밝기에서 거칠기 · 금속성 · AO · 디테일 노멀을 추정해 빛 계산에 씁니다. 켜면 Relight가 0일 때 0.7로 올라갑니다. 맵은 View의 Roughness · Metal · AO 버튼과 Normals 보기에서 확인하세요.</p>
+    </section>
+
+    <section>
+      <h2>Play</h2>
+      <div class="seg">
+        <button id="throwBasket">Basketballs · B</button>
+        <button id="throwGlow">Glow balls · G</button>
+        <button id="throwPaint">Paintballs · P</button>
+      </div>
+      <button id="flash" class="wide">Flashlight · F</button>
+      <label class="row"><span>Darken room</span><input id="dark" type="range" min="0" max="1" step="0.01" value="0"></label>
+      <div class="seg">
+        <button id="clearBalls">Clear balls</button>
+        <button id="clearPaint">Clear paint</button>
+      </div>
+      <p class="help"><span id="playHint">Press the key to throw one where the pointer is aiming, or pick a button and click in the scene.</span> <span id="ballCount"></span></p>
+    </section>
+
+    <button id="reset" class="wide">Reset view</button>
+    <button id="exportGlb" class="wide">Export GLB</button>
+    <p id="exportNote" class="help"></p>
+    <p id="stats" class="stats"></p>
+    <p class="help">Drag to orbit · right-drag or two fingers to pan · scroll to zoom · W A S D Q E to fly · B ball · G glow ball · P paintball · F flashlight</p>
+    <p class="credit">Ported from <a href="https://github.com/xikhar/playbanana3">xikhar/playbanana3</a> · MIT License · Copyright (c) 2026 Shikhar Mishra. Uploading, pasting, the new-scene rule and automatic depth were added here. Sample scenes are from that repository, resized to 1440 px. Automatic depth: <a href="https://github.com/DepthAnything/Depth-Anything-V2">Depth Anything V2</a> Small (Apache-2.0; ONNX export by <a href="https://huggingface.co/onnx-community/depth-anything-v2-small">onnx-community</a>) run with <a href="https://github.com/microsoft/onnxruntime">ONNX Runtime Web</a> (MIT), entirely in this browser.</p>
+    <details class="credit" style="border-top:0;padding-top:0;margin-top:6px">
+      <summary>MIT License</summary>
+      <p>Copyright (c) 2026 Shikhar Mishra</p>
+      <p>Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:</p>
+      <p>The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.</p>
+      <p>THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.</p>
+    </details>
+  </aside>
+  <main id="stage">
+    <canvas id="gl"></canvas>
+    <div id="empty">Drop images here, or pick a sample</div>
+    <div id="drop">Drop to load</div>
+    <div id="busy" role="status"></div>
+  </main>
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>
